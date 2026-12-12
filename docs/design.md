@@ -1,0 +1,142 @@
+# Design
+
+This document explains how lambda-lease works and why it is built this way.
+
+## Goals
+
+1. A lock that fits how Lambda runs code: hard deadlines, frozen processes, concurrent invocations in one process.
+2. An API small enough to remember.
+3. Stated guarantees, including the ones it does not give.
+
+Out of scope for now: other storage backends, reentrant leases, read/write leases and semaphores.
+
+## The item
+
+One DynamoDB item per key.
+
+| Attribute   | Type   | Meaning                                                         |
+| ----------- | ------ | --------------------------------------------------------------- |
+| `pk`        | string | The key, with the configured prefix                             |
+| `owner`     | string | Random id of the current holder. Absent when the key is free    |
+| `token`     | number | Counter, incremented on every acquisition                       |
+| `expiresAt` | number | Epoch milliseconds after which the lease no longer counts       |
+| `purgeAt`   | number | Epoch seconds for DynamoDB's TTL, 30 days after the last expiry |
+
+## Three writes
+
+Every operation is a single conditional `UpdateItem`. There are no reads, no transactions and no deletes, which is why
+one IAM permission is enough.
+
+**Acquire**
+
+```
+SET owner = :owner, expiresAt = :expiresAt, purgeAt = :purgeAt ADD token 1
+IF  attribute_not_exists(owner) OR expiresAt < :freeBefore OR owner = :owner
+```
+
+The first clause covers a new or released key, the second an expired one. The third makes the write safe to retry: if
+the first attempt reached DynamoDB but its response was lost, the SDK's retry would otherwise see its own lease and
+report the key as busy. A retry can increment the token twice, which is harmless because the token only has to grow.
+
+**Renew**
+
+```
+SET expiresAt = :expiresAt, purgeAt = :purgeAt
+IF  owner = :owner
+```
+
+**Release**
+
+```
+REMOVE owner
+IF  owner = :owner
+```
+
+Release keeps the item, so the token survives. Only the owner can renew or release, so a holder that lost its lease
+cannot disturb the next one.
+
+## Expiry is checked in the write, not by TTL
+
+DynamoDB's TTL deletes items in the background and can lag well behind the timestamp. It is used only to clean up keys
+that have been idle for a month. Whether a lease is still valid is decided by the condition on `expiresAt` at the
+moment someone tries to take the key.
+
+## Time
+
+The holder computes `expiresAt` from its own clock, and a contender compares it with its own clock. Two things keep
+that honest:
+
+- A contender treats a lease as free only when it has been expired for 500 ms (`freeBefore = now - 500`). This absorbs
+  ordinary clock differences between Lambda environments, which synchronise their clocks.
+- The holder stops trusting its lease at `expiresAt` by its own clock: the signal aborts with `LeaseLostError`.
+
+AWS's Java lock client takes a different route: a contender watches the record and takes over only when it has not
+changed for a full lease duration, which needs no clock agreement at all. The price is that taking over a dead lease
+always costs one full lease duration of waiting, plus a read. For short-lived functions that delay is expensive, so
+this library accepts a dependency on roughly synchronised clocks and says so.
+
+Neither approach protects against a holder that is paused for longer than its lease and then continues. That is what
+the fencing token is for.
+
+## The fencing token
+
+`token` is incremented inside the acquiring write, so two holders of the same key can never see the same value, and a
+later holder always sees a larger one. A resource that stores the highest token it has accepted can reject writes from
+a stale holder.
+
+The token restarts at 1 if the item is purged after 30 idle days. A resource that keeps tokens for longer than that
+should treat a key with no activity for a month as new.
+
+## Lambda specifics
+
+**Deadline.** With a `context`, the library reads the remaining time once, when the lease is requested:
+
+- `hardDeadline` is the moment the invocation times out. `expiresAt` is never set past it, so a lease cannot outlive
+  the invocation that took it.
+- One second before that, the signal aborts with a `TimeoutError`. Renewal continues until the hard deadline so the
+  lease stays valid while the handler unwinds and releases.
+- If less than a second remains, the call resolves to `null` without writing anything.
+
+**Frozen processes.** Lambda freezes the process between invocations, and timers do not run while it is frozen. That is
+fine for a lease released inside the invocation. A lease that is leaked would resume renewing when the process thaws
+for a later invocation, so renewal is capped: at the hard deadline with a `context`, and at 15 minutes without one.
+
+**Concurrent invocations.** On Lambda Managed Instances one process handles several invocations at once. The library
+keeps no module-level state per invocation: every lease has its own owner id, timers and `AbortController`.
+
+**Timers are unref'd.** A held lease never keeps the process alive.
+
+## Renewal
+
+With `renew: true` a timer fires every `ttlMs / 4`. A renewal that fails for a transient reason is retried on the next
+tick, on top of the AWS SDK's own retries, so the lease survives two failed renewals in a row but not three. A separate timer fires at `expiresAt` and aborts the signal if no renewal
+got through in time. A renewal rejected by the condition means someone else holds the key, and the signal aborts at
+once.
+
+With `renew: false` there is no timer. With a `context` the lease is written once with `expiresAt = hardDeadline`.
+
+## Waiting
+
+A waiting caller retries the acquiring write every 100 to 300 ms, chosen at random to keep waiters from moving in
+step. It gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
+
+There is no queue and no fairness: whichever waiter writes first after a release gets the key.
+
+## Failure behaviour
+
+| Situation                               | Result                                                   |
+| --------------------------------------- | -------------------------------------------------------- |
+| Key is held by someone else             | `null`                                                   |
+| Wait ran out                            | `null`                                                   |
+| Table missing, no permission, throttled | The call rejects with the AWS SDK error                  |
+| Renewal keeps failing                   | Signal aborts at expiry with `LeaseLostError('expired')` |
+| Someone else took the key               | Signal aborts with `LeaseLostError('taken')`             |
+| Release fails                           | Swallowed. The lease expires by itself                   |
+| Function crashes while holding          | Key frees itself after `ttlMs` plus 500 ms               |
+
+## Testing
+
+- **Unit tests** run the lease logic against an in-memory store with a fake clock. They cover renewal, expiry,
+  deadlines and release.
+- **Integration tests** run the real store against DynamoDB Local, including a contention test: 20 workers take the
+  same key 5 times each, and the test fails if two of them are ever inside at once or if tokens repeat or go backwards.
