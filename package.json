@@ -1,6 +1,6 @@
 {
   "name": "lambda-lease",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Distributed locks for AWS Lambda, backed by DynamoDB",
   "license": "MIT",
   "author": "Vitalii Drozhdin",
