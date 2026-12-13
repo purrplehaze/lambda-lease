@@ -8,6 +8,10 @@
     "type": "git",
     "url": "git+https://github.com/purrplehaze/lambda-lease.git"
   },
+  "homepage": "https://github.com/purrplehaze/lambda-lease#readme",
+  "bugs": {
+    "url": "https://github.com/purrplehaze/lambda-lease/issues"
+  },
   "keywords": [
     "aws",
     "lambda",
@@ -34,8 +38,11 @@
     },
     "./package.json": "./package.json"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome check --write .",
@@ -45,7 +52,8 @@
     "db:stop": "docker stop lambda-lease-dynamodb",
     "e2e:deploy": "./e2e/deploy.sh",
     "e2e": "node e2e/run.mjs",
-    "e2e:teardown": "./e2e/teardown.sh"
+    "e2e:teardown": "./e2e/teardown.sh",
+    "prepack": "pnpm build"
   },
   "peerDependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0"
