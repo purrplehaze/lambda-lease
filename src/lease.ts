@@ -35,7 +35,17 @@ interface HeldLeaseParams {
   softDeadline: number | undefined;
 }
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener('abort', done, { once: true });
+  });
 
 const pollDelay = () => POLL_MS * (0.5 + Math.random());
 
@@ -157,9 +167,11 @@ async function acquire(
   const ttlMs = options.ttlMs ?? defaults.ttlMs;
   const renew = options.renew ?? defaults.renew;
   const waitMs = options.waitMs ?? 0;
+  const { signal } = options;
   assertKey(key);
   assertTtl(ttlMs);
   assertWait(waitMs);
+  signal?.throwIfAborted();
 
   const start = Date.now();
   const remaining = options.context?.getRemainingTimeInMillis();
@@ -179,6 +191,11 @@ async function acquire(
     const expiresAt = !renew && remaining !== undefined ? hardDeadline : Math.min(now + ttlMs, hardDeadline);
     const result = await store.acquire({ key: storeKey, owner, freeBefore: now - CLOCK_SKEW_MS, expiresAt });
     if (result.acquired) {
+      if (signal?.aborted) {
+        // The caller gave up while the write was in flight. Hand the key back instead of leaking it.
+        await store.release(storeKey, owner).catch(() => {});
+        throw signal.reason;
+      }
       return new HeldLease({
         store,
         key,
@@ -195,7 +212,8 @@ async function acquire(
 
     const waitLeft = giveUpAt - Date.now();
     if (waitLeft <= 0) return null;
-    await sleep(Math.min(waitLeft, pollDelay()));
+    await sleep(Math.min(waitLeft, pollDelay()), signal);
+    signal?.throwIfAborted();
   }
 }
 

@@ -137,6 +137,79 @@ describe('waiting', () => {
   });
 });
 
+describe('cancelling with a signal', () => {
+  it('rejects with the reason of the signal when it aborts during the wait', async () => {
+    const { lease } = setup();
+    await lease('job');
+    const controller = new AbortController();
+    const reason = new Error('request cancelled');
+
+    const waiting = lease('job', { waitMs: 60_000, signal: controller.signal });
+    const outcome = expect(waiting).rejects.toBe(reason);
+    await vi.advanceTimersByTimeAsync(1_000);
+    controller.abort(reason);
+
+    await outcome;
+  });
+
+  it('stops waiting at once instead of finishing the current pause', async () => {
+    const { lease, store } = setup();
+    await lease('job');
+    const acquire = vi.spyOn(store, 'acquire');
+    const controller = new AbortController();
+
+    const waiting = lease('job', { waitMs: 60_000, signal: controller.signal });
+    const outcome = expect(waiting).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    await outcome;
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(acquire).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects without touching the store when the signal has already aborted', async () => {
+    const { lease, store } = setup();
+
+    await expect(lease('job', { signal: AbortSignal.abort() })).rejects.toThrow();
+
+    expect(store.items.size).toBe(0);
+  });
+
+  it('gives the key back when the signal aborts while the lease is being taken', async () => {
+    const { lease, store } = setup();
+    const controller = new AbortController();
+    store.duringAcquire = () => controller.abort();
+
+    await expect(lease('job', { signal: controller.signal })).rejects.toThrow();
+    store.duringAcquire = undefined;
+
+    expect(await lease('job')).not.toBeNull();
+  });
+
+  it('leaves a lease that is already held alone', async () => {
+    const { lease } = setup();
+    const controller = new AbortController();
+    const held = await lease('job', { signal: controller.signal });
+
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(held?.signal.aborted).toBe(false);
+    expect(await lease('job')).toBeNull();
+  });
+
+  it('passes the cancellation through lease.run', async () => {
+    const { lease } = setup();
+    await lease('job');
+    const task = vi.fn();
+
+    await expect(lease.run('job', { waitMs: 1_000, signal: AbortSignal.abort() }, task)).rejects.toThrow();
+
+    expect(task).not.toHaveBeenCalled();
+  });
+});
+
 describe('renewal', () => {
   it('keeps the lease alive well past its ttl', async () => {
     const { lease } = setup();

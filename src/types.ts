@@ -23,6 +23,11 @@ export interface LeaseOptions {
   context?: InvocationContext;
   /** How long to wait for a busy lease. Default 0: return null straight away. */
   waitMs?: number;
+  /**
+   * Cancels the call when it aborts: the promise rejects with the signal's reason.
+   * A lease that is already held is not affected.
+   */
+  signal?: AbortSignal;
   /** Overrides the configured `ttlMs` for this call. */
   ttlMs?: number;
   /** Overrides the configured `renew` for this call. */

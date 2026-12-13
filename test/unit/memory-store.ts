@@ -11,8 +11,11 @@ export class MemoryStore implements Store {
   readonly items = new Map<string, Item>();
   failRenewals = false;
   failReleases = false;
+  /** Called while an acquire request is "on the wire", before it takes effect. */
+  duringAcquire: (() => void) | undefined;
 
   async acquire({ key, owner, freeBefore, expiresAt }: AcquireRequest): Promise<AcquireResult> {
+    this.duringAcquire?.();
     const item = this.items.get(key);
     const free = !item?.owner || item.expiresAt < freeBefore || item.owner === owner;
     if (!free) return { acquired: false };
