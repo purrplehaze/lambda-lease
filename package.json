@@ -42,13 +42,17 @@
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "db:start": "docker run -d --rm --name lambda-lease-dynamodb -p 8000:8000 amazon/dynamodb-local",
-    "db:stop": "docker stop lambda-lease-dynamodb"
+    "db:stop": "docker stop lambda-lease-dynamodb",
+    "e2e:deploy": "./e2e/deploy.sh",
+    "e2e": "node e2e/run.mjs",
+    "e2e:teardown": "./e2e/teardown.sh"
   },
   "peerDependencies": {
     "@aws-sdk/client-dynamodb": "^3.0.0"
   },
   "devDependencies": {
     "@aws-sdk/client-dynamodb": "^3.1189.0",
+    "@aws-sdk/client-lambda": "^3.1189.0",
     "@biomejs/biome": "^2.6.11",
     "@types/node": "^22.20.8",
     "typescript": "^7.0.2",
