@@ -1,5 +1,7 @@
 # lambda-lease
 
+[![CI](https://github.com/purrplehaze/lambda-lease/actions/workflows/ci.yml/badge.svg)](https://github.com/purrplehaze/lambda-lease/actions/workflows/ci.yml)
+
 Distributed locks for AWS Lambda, backed by DynamoDB.
 
 ```ts
