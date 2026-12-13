@@ -15,7 +15,8 @@ export const handler = async (event: { accountId: string }, context: Context) =>
 }; // released here, also when the code throws
 ```
 
-> **Status:** pre-release. The API may still change before 1.0, and the library has not run in production yet.
+> **Status:** pre-release. The API may still change before 1.0. It is tested end to end on AWS Lambda but has not run
+> in a production system yet.
 
 ## Why another lock library
 
@@ -200,7 +201,10 @@ released keeps renewing for up to 15 minutes.
 - **Tokens restart if an item is purged.** Released items are kept for 30 days of inactivity so the token keeps
   growing. After that DynamoDB removes the item and the next token for that key is 1.
 - **Waiting costs writes.** A waiting caller retries about five times a second.
+- **Not fair.** There is no queue. A caller that releases and asks again straight away usually beats the waiters.
 - **Not reentrant.** Asking for a key you already hold resolves to `null`.
+- **The lease does not keep the process alive.** Its timers are unref'd, like `AbortSignal.timeout()`. Waiting on
+  `held.signal` alone, with no other work in flight, lets Node.js exit.
 
 The reasoning behind these choices is in [docs/design.md](docs/design.md).
 
@@ -213,6 +217,13 @@ pnpm db:start           # DynamoDB Local in Docker
 pnpm test:integration   # tests against it, including a contention test
 pnpm db:stop
 ```
+
+### End-to-end tests on AWS
+
+`e2e/` holds a suite that runs the built library on real Lambda functions (Node.js 22 and 24) against a real table,
+with only `dynamodb:UpdateItem` granted on it. It checks mutual exclusion under contention and the cases a local test
+cannot reach: an invocation killed by its timeout, a crashed process, a lease leaked into a reused process, and a
+blocked event loop. See [e2e/README.md](e2e/README.md) before running it, since it creates resources in your account.
 
 ## License
 

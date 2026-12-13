@@ -104,7 +104,9 @@ for a later invocation, so renewal is capped: at the hard deadline with a `conte
 **Concurrent invocations.** On Lambda Managed Instances one process handles several invocations at once. The library
 keeps no module-level state per invocation: every lease has its own owner id, timers and `AbortController`.
 
-**Timers are unref'd.** A held lease never keeps the process alive.
+**Timers are unref'd.** A held lease never keeps the process alive, which is also how `AbortSignal.timeout()`
+behaves. The consequence showed up in the end-to-end tests: a handler that awaits nothing but the signal's `abort`
+event has an empty event loop, and the Lambda runtime exits. Real handlers have I/O in flight, which keeps it alive.
 
 ## Renewal
 
@@ -120,7 +122,10 @@ With `renew: false` there is no timer. With a `context` the lease is written onc
 A waiting caller retries the acquiring write every 100 to 300 ms, chosen at random to keep waiters from moving in
 step. It gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
 
-There is no queue and no fairness: whichever waiter writes first after a release gets the key.
+There is no queue and no fairness: whichever caller writes first after a release gets the key. A holder that releases
+and immediately asks again writes before any sleeping waiter wakes up, so in a tight loop it can keep the key for
+several rounds. In the end-to-end tests with five such loops, a waiter needed up to 1.2 s for a key that was held for
+a few milliseconds at a time.
 
 ## Failure behaviour
 
