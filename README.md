@@ -89,6 +89,13 @@ await using held = await lease('nightly-report', { context, waitMs: 5_000 });
 if (!held) throw new Error('still busy after 5 seconds');
 ```
 
+Pass a `signal` to stop waiting early, for example when the request you are serving is cancelled. The call then rejects
+with the signal's reason, as `fetch` does.
+
+```ts
+await using held = await lease('nightly-report', { context, waitMs: 5_000, signal: request.signal });
+```
+
 ### Callback form
 
 ```ts
@@ -163,11 +170,12 @@ Returns the `lease` function.
 | --------- | ----------- | ----------------------------------------------------------------- |
 | `context` | none        | The Lambda context. Bounds the lease by the invocation's deadline |
 | `waitMs`  | `0`         | How long to wait for a busy key                                   |
+| `signal`  | none        | An `AbortSignal` that cancels the call                            |
 | `ttlMs`   | from config | Override for this call                                            |
 | `renew`   | from config | Override for this call                                            |
 
-Resolves to a `Lease` or `null`. It rejects only when something is wrong: invalid arguments, a missing table, missing
-permissions, or DynamoDB being unreachable.
+Resolves to a `Lease` or `null`. It rejects when your `signal` aborts, and otherwise only when something is wrong:
+invalid arguments, a missing table, missing permissions, or DynamoDB being unreachable.
 
 ### `lease.run(key, options?, fn)`
 

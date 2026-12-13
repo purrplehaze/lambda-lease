@@ -122,6 +122,12 @@ With `renew: false` there is no timer. With a `context` the lease is written onc
 A waiting caller retries the acquiring write every 100 to 300 ms, chosen at random to keep waiters from moving in
 step. It gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
 
+A caller can pass its own `AbortSignal`. Busy and timed out are ordinary outcomes and resolve to `null`, but a
+cancellation is the caller's own decision to stop, so it rejects with the signal's reason, the way `fetch` and Node's
+timers do. If the signal aborts while the acquiring write is in flight and that write succeeds, the key is released
+again before the call rejects, so a cancelled call never leaves a lease behind. Once a lease is returned, the caller's
+signal has no further effect on it.
+
 There is no queue and no fairness: whichever caller writes first after a release gets the key. A holder that releases
 and immediately asks again writes before any sleeping waiter wakes up, so in a tight loop it can keep the key for
 several rounds. In the end-to-end tests with five such loops, a waiter needed up to 1.2 s for a key that was held for
@@ -133,6 +139,7 @@ a few milliseconds at a time.
 | --------------------------------------- | -------------------------------------------------------- |
 | Key is held by someone else             | `null`                                                   |
 | Wait ran out                            | `null`                                                   |
+| The caller's `signal` aborted           | The call rejects with the signal's reason                |
 | Table missing, no permission, throttled | The call rejects with the AWS SDK error                  |
 | Renewal keeps failing                   | Signal aborts at expiry with `LeaseLostError('expired')` |
 | Someone else took the key               | Signal aborts with `LeaseLostError('taken')`             |
