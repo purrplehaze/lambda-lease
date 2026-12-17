@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows
 - Waiting for a busy key costs fewer writes. A failed attempt now learns how long the holder has had the key, and the
   pause before the next attempt grows with that, from 100 to 300 ms up to 1 to 3 s. Waiting 30 seconds for one holder
   takes about 25 writes instead of 150. A lease that expires is still taken over as soon as it can be.
-- The lease item has a new attribute, `acquiredAt`. No migration or new permission is needed, and callers on 0.2.0 can
+- The lease item has two new attributes, `acquiredAt` and `acquiredBy`. No migration or new permission is needed, and callers on 0.2.0 can
   share a table with newer ones.
 
 ## 0.2.0 - 2026-12-13

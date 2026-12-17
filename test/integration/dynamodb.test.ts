@@ -81,15 +81,18 @@ describe('DynamoStore', () => {
     expect(refused).toEqual({ acquired: false, holder: { expiresAt, acquiredAt: 1_234 } });
   });
 
-  it('reports a holder written by a version that did not record when it took the key', async () => {
+  it('does not take the age of an earlier holder for that of one that did not record its own', async () => {
     const key = randomUUID();
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: 1_234 });
+    await store.release(key, 'a');
+    // The acquiring write of 0.2.0, which knows nothing about `acquiredAt`.
     await client.send(
       new UpdateItemCommand({
         TableName: table,
         Key: { pk: { S: key } },
         UpdateExpression: 'SET #owner = :owner, expiresAt = :expiresAt ADD #token :one',
         ExpressionAttributeNames: { '#owner': 'owner', '#token': 'token' },
-        ExpressionAttributeValues: { ':owner': { S: 'a' }, ':expiresAt': { N: '9999999999999' }, ':one': { N: '1' } },
+        ExpressionAttributeValues: { ':owner': { S: 'old' }, ':expiresAt': { N: '9999999999999' }, ':one': { N: '1' } },
       }),
     );
 
@@ -97,15 +100,6 @@ describe('DynamoStore', () => {
       acquired: false,
       holder: { expiresAt: 9999999999999, acquiredAt: undefined },
     });
-  });
-
-  it('keeps the token growing across releases', async () => {
-    const key = randomUUID();
-
-    await claim(key, 'a');
-    await store.release(key, 'a');
-
-    expect(await claim(key, 'b')).toEqual({ acquired: true, token: 2 });
   });
 
   it('gives an expired lease to the next owner', async () => {

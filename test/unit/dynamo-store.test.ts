@@ -23,12 +23,28 @@ describe('a failed condition from another copy of the SDK', () => {
   });
 
   it('reports the holder that DynamoDB returns with the failure', async () => {
-    const Item = { token: { N: '7' }, expiresAt: { N: '5000' }, acquiredAt: { N: '1000' }, owner: { S: 'b' } };
+    const Item = {
+      token: { N: '7' },
+      expiresAt: { N: '5000' },
+      acquiredAt: { N: '1000' },
+      acquiredBy: { S: 'b' },
+      owner: { S: 'b' },
+    };
     const store = storeThatFailsWith(Object.assign(foreignConditionFailure(), { Item }));
 
     expect(await store.acquire(request)).toEqual({
       acquired: false,
       holder: { expiresAt: 5000, acquiredAt: 1000 },
+    });
+  });
+
+  it('ignores an age that was written by an earlier holder', async () => {
+    const Item = { expiresAt: { N: '5000' }, acquiredAt: { N: '1000' }, acquiredBy: { S: 'a' }, owner: { S: 'b' } };
+    const store = storeThatFailsWith(Object.assign(foreignConditionFailure(), { Item }));
+
+    expect(await store.acquire(request)).toEqual({
+      acquired: false,
+      holder: { expiresAt: 5000, acquiredAt: undefined },
     });
   });
 

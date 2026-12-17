@@ -21,6 +21,7 @@ One DynamoDB item per key.
 | `token`      | number | Counter, incremented on every acquisition                       |
 | `expiresAt`  | number | Epoch milliseconds after which the lease no longer counts       |
 | `acquiredAt` | number | Epoch milliseconds when the holder took the key                 |
+| `acquiredBy` | string | The `owner` that wrote `acquiredAt`                             |
 | `purgeAt`    | number | Epoch seconds for DynamoDB's TTL, 30 days after the last expiry |
 
 ## Three writes
@@ -31,7 +32,8 @@ one IAM permission is enough.
 **Acquire**
 
 ```
-SET owner = :owner, expiresAt = :expiresAt, acquiredAt = :now, purgeAt = :purgeAt ADD token 1
+SET owner = :owner, expiresAt = :expiresAt, acquiredAt = :now, acquiredBy = :owner, purgeAt = :purgeAt
+ADD token 1
 IF  attribute_not_exists(owner) OR expiresAt < :freeBefore OR owner = :owner
 ```
 
@@ -133,7 +135,8 @@ like this:
   release is noticed after about an eighth of the hold time on average, and after 1 s on average for any hold longer
   than 8 s. Waiting 30 s for one holder takes about 25 writes where a fixed 200 ms pause took 150.
 - **The age comes from `acquiredAt`,** so a caller that arrives at a long-held key is slow from its first attempt, and
-  a new holder starts short again. A lease written by a version that did not store it is polled at the short pause.
+  a new holder starts short again. A holder on a version that does not write it leaves an earlier holder's value on the item, so `acquiredAt` counts
+  only when `acquiredBy` names the current owner. Otherwise the key is polled at the short pause.
 - **The pause never runs past `expiresAt` plus the clock allowance.** A dead holder's key is taken over as soon as the
   condition allows, exactly as before. This is all `expiresAt` is used for: with renewal on it keeps moving and only
   says that the holder is alive, not when it will release, which is why the pause is based on age instead.

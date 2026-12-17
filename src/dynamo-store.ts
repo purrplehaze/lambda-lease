@@ -10,6 +10,7 @@ const NAMES = {
   '#token': 'token',
   '#expiresAt': 'expiresAt',
   '#acquiredAt': 'acquiredAt',
+  '#acquiredBy': 'acquiredBy',
   '#purgeAt': 'purgeAt',
 };
 
@@ -27,7 +28,9 @@ function holderFrom(error: unknown): Holder | undefined {
   const item = (error as { Item?: Record<string, AttributeValue> }).Item;
   const expiresAt = numberIn(item?.expiresAt);
   if (expiresAt === undefined) return undefined;
-  return { expiresAt, acquiredAt: numberIn(item?.acquiredAt) };
+  // A holder on a version that does not write `acquiredAt` leaves the previous holder's value on the item.
+  const ownAge = item?.acquiredBy?.S !== undefined && item.acquiredBy.S === item.owner?.S;
+  return { expiresAt, acquiredAt: ownAge ? numberIn(item?.acquiredAt) : undefined };
 }
 
 export class DynamoStore implements Store {
@@ -46,8 +49,8 @@ export class DynamoStore implements Store {
           TableName: this.#table,
           Key: { pk: { S: key } },
           UpdateExpression:
-            'SET #owner = :owner, #expiresAt = :expiresAt, #acquiredAt = :acquiredAt, #purgeAt = :purgeAt ' +
-            'ADD #token :one',
+            'SET #owner = :owner, #expiresAt = :expiresAt, #acquiredAt = :acquiredAt, #acquiredBy = :owner, ' +
+            '#purgeAt = :purgeAt ADD #token :one',
           // The owner clause makes a retried request succeed when the first attempt landed but its response was lost.
           ConditionExpression: 'attribute_not_exists(#owner) OR #expiresAt < :freeBefore OR #owner = :owner',
           ExpressionAttributeNames: NAMES,
