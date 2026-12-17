@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, minor versions may contain breaking changes.
 
+## Unreleased
+
+### Changed
+
+- Waiting for a busy key costs fewer writes. A failed attempt now learns how long the holder has had the key, and the
+  pause before the next attempt grows with that, from 100 to 300 ms up to 1 to 3 s. Waiting 30 seconds for one holder
+  takes about 25 writes instead of 150. A lease that expires is still taken over as soon as it can be.
+- The lease item has a new attribute, `acquiredAt`. No migration or new permission is needed, and callers on 0.2.0 can
+  share a table with newer ones.
+
 ## 0.2.0 - 2026-12-13
 
 ### Added

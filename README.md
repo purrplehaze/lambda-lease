@@ -211,7 +211,9 @@ released keeps renewing for up to 15 minutes.
   `token` wherever a stale write would do damage.
 - **Tokens restart if an item is purged.** Released items are kept for 30 days of inactivity so the token keeps
   growing. After that DynamoDB removes the item and the next token for that key is 1.
-- **Waiting costs writes.** A waiting caller retries about five times a second.
+- **Waiting costs writes.** A waiting caller retries about five times a second at first and slows down while the same
+  holder keeps the key, to about once every two seconds. A key held for a long time is therefore picked up to a couple
+  of seconds after its release. Many callers queueing for a key that changes hands quickly all stay at the fast rate.
 - **Not fair.** There is no queue. A caller that releases and asks again straight away usually beats the waiters.
 - **Not reentrant.** Asking for a key you already hold resolves to `null`.
 - **The lease does not keep the process alive.** Its timers are unref'd, like `AbortSignal.timeout()`. Waiting on

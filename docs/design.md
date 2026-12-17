@@ -14,13 +14,14 @@ Out of scope for now: other storage backends, reentrant leases, read/write lease
 
 One DynamoDB item per key.
 
-| Attribute   | Type   | Meaning                                                         |
-| ----------- | ------ | --------------------------------------------------------------- |
-| `pk`        | string | The key, with the configured prefix                             |
-| `owner`     | string | Random id of the current holder. Absent when the key is free    |
-| `token`     | number | Counter, incremented on every acquisition                       |
-| `expiresAt` | number | Epoch milliseconds after which the lease no longer counts       |
-| `purgeAt`   | number | Epoch seconds for DynamoDB's TTL, 30 days after the last expiry |
+| Attribute    | Type   | Meaning                                                         |
+| ------------ | ------ | --------------------------------------------------------------- |
+| `pk`         | string | The key, with the configured prefix                             |
+| `owner`      | string | Random id of the current holder. Absent when the key is free    |
+| `token`      | number | Counter, incremented on every acquisition                       |
+| `expiresAt`  | number | Epoch milliseconds after which the lease no longer counts       |
+| `acquiredAt` | number | Epoch milliseconds when the holder took the key                 |
+| `purgeAt`    | number | Epoch seconds for DynamoDB's TTL, 30 days after the last expiry |
 
 ## Three writes
 
@@ -30,9 +31,12 @@ one IAM permission is enough.
 **Acquire**
 
 ```
-SET owner = :owner, expiresAt = :expiresAt, purgeAt = :purgeAt ADD token 1
+SET owner = :owner, expiresAt = :expiresAt, acquiredAt = :now, purgeAt = :purgeAt ADD token 1
 IF  attribute_not_exists(owner) OR expiresAt < :freeBefore OR owner = :owner
 ```
+
+The write asks DynamoDB to return the existing item when the condition fails (`ReturnValuesOnConditionCheckFailure`).
+That costs no extra capacity and no extra permission, and it tells a refused caller who is in the way.
 
 The first clause covers a new or released key, the second an expired one. The third makes the write safe to retry: if
 the first attempt reached DynamoDB but its response was lost, the SDK's retry would otherwise see its own lease and
@@ -119,8 +123,31 @@ With `renew: false` there is no timer. With a `context` the lease is written onc
 
 ## Waiting
 
-A waiting caller retries the acquiring write every 100 to 300 ms, chosen at random to keep waiters from moving in
-step. It gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
+A failed attempt is a write and is billed as one, so the question is how seldom a waiter can look without making the
+hand-over slow. A refused attempt returns the holder's `token`, `expiresAt` and `acquiredAt`, and the waiter uses them
+like this:
+
+- **The pause grows with the holder's age.** A holder that took the key a moment ago is likely to give it back soon,
+  and one that has had it for a minute is not. The pause is a quarter of the time the holder has had the key, no less
+  than 200 ms and no more than 2 s, then varied at random by half either way to keep waiters from moving in step. So a
+  release is noticed after about an eighth of the hold time on average, and after 1 s on average for any hold longer
+  than 8 s. Waiting 30 s for one holder takes about 25 writes where a fixed 200 ms pause took 150.
+- **The age comes from `acquiredAt`,** so a caller that arrives at a long-held key is slow from its first attempt. For
+  a lease written by a version that did not store it, the age is counted from the waiter's first look.
+- **A new `token` means a new holder,** and the pause starts short again.
+- **The pause never runs past `expiresAt` plus the clock allowance.** A dead holder's key is taken over as soon as the
+  condition allows, exactly as before. This is all `expiresAt` is used for: with renewal on it keeps moving and only
+  says that the holder is alive, not when it will release, which is why the pause is based on age instead.
+
+A waiter gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
+
+What this does not improve: many callers queueing for a key that is held for a few milliseconds at a time. Every
+hand-over is a new holder, so they all stay at the short pause, about five writes a second each.
+
+Reading the item before writing was considered. An eventually consistent `GetItem` costs about a tenth of a write, so
+polling by read would cut the bill further at any interval. It would also make every caller need a second permission,
+`dynamodb:GetItem`, and break the ones deployed with `UpdateItem` only. It stays out until there is a need that the
+backoff does not cover.
 
 A caller can pass its own `AbortSignal`. Busy and timed out are ordinary outcomes and resolve to `null`, but a
 cancellation is the caller's own decision to stop, so it rejects with the signal's reason, the way `fetch` and Node's
@@ -149,6 +176,6 @@ a few milliseconds at a time.
 ## Testing
 
 - **Unit tests** run the lease logic against an in-memory store with a fake clock. They cover renewal, expiry,
-  deadlines and release.
+  deadlines, release and how often a waiter looks.
 - **Integration tests** run the real store against DynamoDB Local, including a contention test: 20 workers take the
   same key 5 times each, and the test fails if two of them are ever inside at once or if tokens repeat or go backwards.
