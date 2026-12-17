@@ -214,7 +214,9 @@ released keeps renewing for up to 15 minutes.
 - **Waiting costs writes.** A waiting caller retries about five times a second at first and slows down while the same
   holder keeps the key, to about once every two seconds. A key held for a long time is therefore picked up to a couple
   of seconds after its release. Many callers queueing for a key that changes hands quickly all stay at the fast rate.
-- **Not fair.** There is no queue. A caller that releases and asks again straight away usually beats the waiters.
+- **Not fair.** There is no queue. A caller that releases and asks again straight away usually beats the waiters. A
+  waiter that has slowed down behind a long-held key can also lose it to a caller that happens to ask right after the
+  release, and then waits for that holder in turn.
 - **Not reentrant.** Asking for a key you already hold resolves to `null`.
 - **The lease does not keep the process alive.** Its timers are unref'd, like `AbortSignal.timeout()`. Waiting on
   `held.signal` alone, with no other work in flight, lets Node.js exit.

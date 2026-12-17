@@ -143,6 +143,12 @@ like this:
 
 A waiter gives up when `waitMs` has passed, or earlier if the invocation would no longer have useful time left.
 
+What it costs: a slowed-down waiter leaves the key unwatched for up to 3 s, and a caller whose first attempt falls
+into that gap after a release takes the key ahead of it. The more callers try a long-held key without waiting, the
+more often a waiter runs out of `waitMs` where the fixed 200 ms pause would have won. In a simulation with a key held
+10 s at a time, one caller waiting 30 s and another caller trying once a second, the waiter timed out in 20% of runs
+instead of 0.1%; with a try every 3 s it was 3%. Lowering `MAX_POLL_MS` trades writes back for a narrower gap.
+
 What this does not improve: many callers queueing for a key that is held for a few milliseconds at a time. Every
 hand-over is a new holder, so they all stay at the short pause, about five writes a second each.
 
