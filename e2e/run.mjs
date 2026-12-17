@@ -190,6 +190,22 @@ const scenarios = {
 
   'load: many waiters on one key': () => contention(NODE24, LOAD.waiters, { rounds: 1, holdMs: 5, waitMs: 55_000 }),
 
+  async 'load: waiters back off while a holder keeps the key'() {
+    const key = `backoff-${run}`;
+    const holdMs = 20_000;
+    const [held, waiters] = await Promise.all([
+      invoke(NODE24, { scenario: 'hold', key, holdMs }),
+      sleep(8_000).then(() => invokeMany(LOAD.simultaneous, NODE24, { scenario: 'wait', key, waitMs: 40_000 })),
+    ]);
+    const failed = waiters.filter((waiter) => waiter.failed).length;
+    const missed = waiters.filter((waiter) => !waiter.failed && !waiter.acquired).length;
+    const writes = summarise(waiters.map((waiter) => waiter.writes ?? 0));
+    const handOverMs = Math.min(...waiters.map((waiter) => waiter.acquiredAt ?? Infinity)) - held.releasedAt;
+    // Each waiter is there for about 12 s of the hold, which used to cost about 60 writes.
+    const ok = failed === 0 && missed === 0 && writes.p50 <= 20 && between(handOverMs, 0, 3_000);
+    return { ok, details: { waiters: waiters.length, writes, handOverMs, missed, failed } };
+  },
+
   async 'latency: uncontended leases'() {
     const results = await invokeMany(LOAD.latency, NODE24, {
       scenario: 'contend',

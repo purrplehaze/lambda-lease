@@ -48,6 +48,9 @@ Every critical section sets a marker that must not exist, updates a counter with
 does a write guarded by the fencing token. Two holders inside at once would show up as an overlap, a lost counter
 update or a rejected token.
 
+**Cost of waiting.** Waiters arrive at a key that is held for 20 seconds. They have to back off to a few writes each
+and still take the key within 3 seconds of its release.
+
 **Latency** of taking and releasing uncontended leases, measured inside Lambda. Treat it as an order of magnitude.
 
 ## Not covered
