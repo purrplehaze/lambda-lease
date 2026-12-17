@@ -102,6 +102,15 @@ describe('DynamoStore', () => {
     });
   });
 
+  it('keeps the token growing across releases', async () => {
+    const key = randomUUID();
+
+    await claim(key, 'a');
+    await store.release(key, 'a');
+
+    expect(await claim(key, 'b')).toEqual({ acquired: true, token: 2 });
+  });
+
   it('gives an expired lease to the next owner', async () => {
     const key = randomUUID();
     await store.acquire({ key, owner: 'a', freeBefore: Date.now(), expiresAt: Date.now() - 1, acquiredAt: Date.now() });
