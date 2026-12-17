@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { LeaseLostError, type LeaseLostReason } from './errors.js';
-import type { Store } from './store.js';
+import type { Holder, Store } from './store.js';
 import type { Lease, LeaseFunction, LeaseOptions, RunResult } from './types.js';
 
 export const DEFAULT_TTL_MS = 10_000;
@@ -10,6 +10,10 @@ export const SAFETY_MARGIN_MS = 1_000;
 /** A contender treats a lease as free only once it has been expired for this long. */
 export const CLOCK_SKEW_MS = 500;
 export const POLL_MS = 200;
+/** However long the holder has had the key, a waiter looks again about this often, which bounds a hand-over. */
+export const MAX_POLL_MS = 2_000;
+/** The pause between two looks at a busy key grows to this share of the time its holder has had it. */
+export const POLL_BACKOFF = 0.25;
 /** Renewing four times per ttl leaves room for two failed renewals in a row before the lease expires. */
 export const RENEWALS_PER_TTL = 4;
 /** Without a Lambda context a lease is never renewed past this, so a leaked one cannot live forever. */
@@ -47,7 +51,33 @@ const sleep = (ms: number, signal?: AbortSignal) =>
     signal?.addEventListener('abort', done, { once: true });
   });
 
-const pollDelay = () => POLL_MS * (0.5 + Math.random());
+/** Keeps waiters from moving in step. */
+const jitter = (ms: number) => ms * (0.5 + Math.random());
+
+/** Returns a function that says how long the current holder has had the key, as far as this waiter can tell. */
+function holderAge() {
+  let token: number | undefined;
+  let since = 0;
+  return (holder: Holder, now: number) => {
+    if (holder.token !== token) {
+      token = holder.token;
+      since = holder.acquiredAt ?? now;
+    }
+    return Math.max(now - since, 0);
+  };
+}
+
+/**
+ * A holder that has just taken the key is likely to give it back soon, and one that has had it for a while is not, so
+ * the pause grows with the holder's age. It never runs past the moment the lease would expire, which keeps taking over
+ * from a dead holder as fast as it was.
+ */
+function pollDelay(holder: Holder | undefined, heldForMs: number, now: number): number {
+  if (!holder) return jitter(POLL_MS);
+  const backoff = Math.min(Math.max(heldForMs * POLL_BACKOFF, POLL_MS), MAX_POLL_MS);
+  const untilExpired = Math.max(holder.expiresAt + CLOCK_SKEW_MS - now, 0) + 1;
+  return Math.min(jitter(backoff), untilExpired + Math.random() * (POLL_MS / 2));
+}
 
 class HeldLease implements Lease {
   readonly key: string;
@@ -182,6 +212,7 @@ async function acquire(
 
   const storeKey = defaults.prefix + key;
   const owner = randomUUID();
+  const heldFor = holderAge();
 
   for (;;) {
     const now = Date.now();
@@ -189,7 +220,13 @@ async function acquire(
 
     // Without renewal the lease has to cover the whole invocation in one go.
     const expiresAt = !renew && remaining !== undefined ? hardDeadline : Math.min(now + ttlMs, hardDeadline);
-    const result = await store.acquire({ key: storeKey, owner, freeBefore: now - CLOCK_SKEW_MS, expiresAt });
+    const result = await store.acquire({
+      key: storeKey,
+      owner,
+      freeBefore: now - CLOCK_SKEW_MS,
+      expiresAt,
+      acquiredAt: now,
+    });
     if (result.acquired) {
       if (signal?.aborted) {
         // The caller gave up while the write was in flight. Hand the key back instead of leaking it.
@@ -210,9 +247,12 @@ async function acquire(
       });
     }
 
-    const waitLeft = giveUpAt - Date.now();
+    const failedAt = Date.now();
+    const waitLeft = giveUpAt - failedAt;
     if (waitLeft <= 0) return null;
-    await sleep(Math.min(waitLeft, pollDelay()), signal);
+    const { holder } = result;
+    const pause = pollDelay(holder, holder ? heldFor(holder, failedAt) : 0, failedAt);
+    await sleep(Math.min(waitLeft, pause), signal);
     signal?.throwIfAborted();
   }
 }

@@ -6,6 +6,8 @@ import {
   DEFAULT_TTL_MS,
   type LeaseDefaults,
   MAX_HOLD_MS,
+  MAX_POLL_MS,
+  POLL_MS,
   SAFETY_MARGIN_MS,
 } from '../../src/lease.js';
 import { MemoryStore } from './memory-store.js';
@@ -134,6 +136,99 @@ describe('waiting', () => {
     await vi.advanceTimersByTimeAsync(5_000 - SAFETY_MARGIN_MS);
 
     expect(await waiting).toBeNull();
+  });
+});
+
+describe('the cost of waiting', () => {
+  /** Makes every pause exactly its nominal length. */
+  const withoutJitter = () => vi.spyOn(Math, 'random').mockReturnValue(0.5);
+
+  const attemptsWhileWaiting = async (lease: ReturnType<typeof setup>['lease'], store: MemoryStore, waitMs: number) => {
+    const acquire = vi.spyOn(store, 'acquire');
+    const waiting = lease('job', { waitMs });
+    await vi.advanceTimersByTimeAsync(waitMs);
+    expect(await waiting).toBeNull();
+    return acquire.mock.calls.length;
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('looks often at a key that was only just taken', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    await lease('job');
+
+    expect(await attemptsWhileWaiting(lease, store, 3 * POLL_MS)).toBe(4);
+  });
+
+  it('looks rarely at a key its holder has had for a long time', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    await lease('job');
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(await attemptsWhileWaiting(lease, store, 10 * MAX_POLL_MS)).toBe(11);
+  });
+
+  it('slows down gradually as the holder keeps the key', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    await lease('job');
+
+    // 150 attempts before the pause started to grow with the holder's age.
+    expect(await attemptsWhileWaiting(lease, store, 30_000)).toBeLessThan(30);
+  });
+
+  it('starts over when the key changes hands', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    const first = await lease('job');
+    await vi.advanceTimersByTimeAsync(60_000);
+    const acquire = vi.spyOn(store, 'acquire');
+    const waiting = lease('job', { waitMs: MAX_POLL_MS + 3 * POLL_MS });
+    await vi.advanceTimersByTimeAsync(MAX_POLL_MS - 1);
+    await first?.release();
+    await lease('job');
+    acquire.mockClear();
+
+    await vi.advanceTimersByTimeAsync(3 * POLL_MS + 1);
+
+    expect(await waiting).toBeNull();
+    expect(acquire).toHaveBeenCalledTimes(4);
+  });
+
+  it('takes over from a dead holder as soon as its lease has expired', async () => {
+    withoutJitter();
+    const { lease } = setup();
+    await lease('job', { renew: false, ttlMs: 10_000 });
+    await vi.advanceTimersByTimeAsync(9_000);
+
+    const waiting = lease('job', { waitMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(1_000 + CLOCK_SKEW_MS + POLL_MS);
+
+    expect(await Promise.race([waiting, 'still waiting'])).toHaveProperty('token', 2);
+  });
+
+  it('measures the age of a holder that did not record it from the first look', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    store.omitAcquiredAt = true;
+    await lease('job');
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(await attemptsWhileWaiting(lease, store, 3 * POLL_MS)).toBe(4);
+  });
+
+  it('keeps the short pause with a store that cannot say who holds the key', async () => {
+    withoutJitter();
+    const { lease, store } = setup();
+    store.hideHolder = true;
+    await lease('job');
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(await attemptsWhileWaiting(lease, store, 3 * POLL_MS)).toBe(4);
   });
 });
 

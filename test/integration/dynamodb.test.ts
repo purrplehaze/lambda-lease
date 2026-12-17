@@ -4,17 +4,19 @@ import {
   DeleteTableCommand,
   DynamoDBClient,
   GetItemCommand,
+  UpdateItemCommand,
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DynamoStore } from '../../src/dynamo-store.js';
 import { createLease } from '../../src/index.js';
 
-const client = new DynamoDBClient({
+const connection = {
   endpoint: process.env.DYNAMODB_ENDPOINT ?? 'http://localhost:8000',
   region: 'local',
   credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
-});
+};
+const client = new DynamoDBClient(connection);
 const table = `leases-${randomUUID()}`;
 
 // In CI the database container can still be starting when the tests begin.
@@ -55,13 +57,47 @@ const inOneSecond = () => Date.now() + 1_000;
 describe('DynamoStore', () => {
   const store = new DynamoStore(client, table);
   const claim = (key: string, owner: string) =>
-    store.acquire({ key, owner, freeBefore: Date.now(), expiresAt: Date.now() + 60_000 });
+    store.acquire({ key, owner, freeBefore: Date.now(), expiresAt: Date.now() + 60_000, acquiredAt: Date.now() });
 
   it('lets exactly one owner hold a key', async () => {
     const key = randomUUID();
 
     expect(await claim(key, 'a')).toEqual({ acquired: true, token: 1 });
-    expect(await claim(key, 'b')).toEqual({ acquired: false });
+    expect(await claim(key, 'b')).toMatchObject({ acquired: false });
+  });
+
+  it('tells a refused owner about the lease that is in the way', async () => {
+    const key = randomUUID();
+    const expiresAt = Date.now() + 60_000;
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt, acquiredAt: 1_234 });
+
+    const refused = await store.acquire({
+      key,
+      owner: 'b',
+      freeBefore: 0,
+      expiresAt: expiresAt + 1,
+      acquiredAt: 5_678,
+    });
+
+    expect(refused).toEqual({ acquired: false, holder: { token: 1, expiresAt, acquiredAt: 1_234 } });
+  });
+
+  it('reports a holder written by a version that did not record when it took the key', async () => {
+    const key = randomUUID();
+    await client.send(
+      new UpdateItemCommand({
+        TableName: table,
+        Key: { pk: { S: key } },
+        UpdateExpression: 'SET #owner = :owner, expiresAt = :expiresAt ADD #token :one',
+        ExpressionAttributeNames: { '#owner': 'owner', '#token': 'token' },
+        ExpressionAttributeValues: { ':owner': { S: 'a' }, ':expiresAt': { N: '9999999999999' }, ':one': { N: '1' } },
+      }),
+    );
+
+    expect(await claim(key, 'b')).toEqual({
+      acquired: false,
+      holder: { token: 1, expiresAt: 9999999999999, acquiredAt: undefined },
+    });
   });
 
   it('keeps the token growing across releases', async () => {
@@ -75,7 +111,7 @@ describe('DynamoStore', () => {
 
   it('gives an expired lease to the next owner', async () => {
     const key = randomUUID();
-    await store.acquire({ key, owner: 'a', freeBefore: Date.now(), expiresAt: Date.now() - 1 });
+    await store.acquire({ key, owner: 'a', freeBefore: Date.now(), expiresAt: Date.now() - 1, acquiredAt: Date.now() });
 
     expect(await claim(key, 'b')).toEqual({ acquired: true, token: 2 });
   });
@@ -101,7 +137,7 @@ describe('DynamoStore', () => {
 
     await store.release(key, 'b');
 
-    expect(await claim(key, 'c')).toEqual({ acquired: false });
+    expect(await claim(key, 'c')).toMatchObject({ acquired: false });
   });
 
   it('writes a purge time for the DynamoDB TTL', async () => {
@@ -111,6 +147,50 @@ describe('DynamoStore', () => {
     const { Item } = await client.send(new GetItemCommand({ TableName: table, Key: { pk: { S: key } } }));
 
     expect(Number(Item?.purgeAt?.N)).toBeGreaterThan(Date.now() / 1000);
+  });
+});
+
+describe('waiting', () => {
+  const store = new DynamoStore(client, table);
+
+  /** A client that counts the requests it sends. */
+  const countingClient = () => {
+    const counted = new DynamoDBClient(connection);
+    const count = { requests: 0 };
+    counted.middlewareStack.add(
+      (next) => (args) => {
+        count.requests++;
+        return next(args);
+      },
+      { step: 'initialize' },
+    );
+    return { counted, count };
+  };
+
+  it('spends few writes on a key its holder has had for a long time', async () => {
+    const key = randomUUID();
+    const tenMinutesAgo = Date.now() - 600_000;
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: tenMinutesAgo });
+    const { counted, count } = countingClient();
+
+    const held = await createLease({ table, client: counted })(key, { waitMs: 3_000 });
+
+    expect(held).toBeNull();
+    // One attempt at the start, one at the end, and a pause of 1 to 3 s in between. It used to take about 15.
+    expect(count.requests).toBeLessThanOrEqual(4);
+    counted.destroy();
+  });
+
+  it('still gets a key that is released while the waiter has backed off', async () => {
+    const key = randomUUID();
+    const tenMinutesAgo = Date.now() - 600_000;
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: tenMinutesAgo });
+
+    const waiting = createLease({ table, client })(key, { waitMs: 10_000 });
+    await store.release(key, 'a');
+    await using held = await waiting;
+
+    expect(held?.token).toBe(2);
   });
 });
 

@@ -13,13 +13,23 @@ const foreignConditionFailure = () =>
     name: 'ConditionalCheckFailedException',
   });
 
-const request = { key: 'job', owner: 'a', freeBefore: 0, expiresAt: 1 };
+const request = { key: 'job', owner: 'a', freeBefore: 0, expiresAt: 1, acquiredAt: 0 };
 
 describe('a failed condition from another copy of the SDK', () => {
   it('means the key is busy when acquiring', async () => {
     const store = storeThatFailsWith(foreignConditionFailure());
 
     expect(await store.acquire(request)).toEqual({ acquired: false });
+  });
+
+  it('reports the holder that DynamoDB returns with the failure', async () => {
+    const Item = { token: { N: '7' }, expiresAt: { N: '5000' }, acquiredAt: { N: '1000' }, owner: { S: 'b' } };
+    const store = storeThatFailsWith(Object.assign(foreignConditionFailure(), { Item }));
+
+    expect(await store.acquire(request)).toEqual({
+      acquired: false,
+      holder: { token: 7, expiresAt: 5000, acquiredAt: 1000 },
+    });
   });
 
   it('means the lease is gone when renewing', async () => {
