@@ -14,6 +14,8 @@ export const POLL_MS = 200;
 export const MAX_POLL_MS = 2_000;
 /** The pause between two looks at a busy key grows to this share of the time its holder has had it. */
 export const POLL_BACKOFF = 0.25;
+/** Waiters for a lease that is about to expire wake up spread over this long instead of all at once. */
+export const TAKEOVER_SPREAD_MS = 100;
 /** Renewing four times per ttl leaves room for two failed renewals in a row before the lease expires. */
 export const RENEWALS_PER_TTL = 4;
 /** Without a Lambda context a lease is never renewed past this, so a leaked one cannot live forever. */
@@ -54,29 +56,18 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 /** Keeps waiters from moving in step. */
 const jitter = (ms: number) => ms * (0.5 + Math.random());
 
-/** Returns a function that says how long the current holder has had the key, as far as this waiter can tell. */
-function holderAge() {
-  let token: number | undefined;
-  let since = 0;
-  return (holder: Holder, now: number) => {
-    if (holder.token !== token) {
-      token = holder.token;
-      since = holder.acquiredAt ?? now;
-    }
-    return Math.max(now - since, 0);
-  };
-}
-
 /**
  * A holder that has just taken the key is likely to give it back soon, and one that has had it for a while is not, so
  * the pause grows with the holder's age. It never runs past the moment the lease would expire, which keeps taking over
  * from a dead holder as fast as it was.
  */
-function pollDelay(holder: Holder | undefined, heldForMs: number, now: number): number {
-  if (!holder) return jitter(POLL_MS);
-  const backoff = Math.min(Math.max(heldForMs * POLL_BACKOFF, POLL_MS), MAX_POLL_MS);
-  const untilExpired = Math.max(holder.expiresAt + CLOCK_SKEW_MS - now, 0) + 1;
-  return Math.min(jitter(backoff), untilExpired + Math.random() * (POLL_MS / 2));
+function pollDelay(holder: Holder | undefined, now: number): number {
+  // A lease written by a version that did not record its age is polled at the short pause, as that version did.
+  if (holder?.acquiredAt === undefined) return jitter(POLL_MS);
+  const backoff = Math.min(Math.max((now - holder.acquiredAt) * POLL_BACKOFF, POLL_MS), MAX_POLL_MS);
+  // The store frees a lease only when `expiresAt < freeBefore`, hence the extra millisecond.
+  const untilFree = Math.max(holder.expiresAt + CLOCK_SKEW_MS - now, 0) + 1;
+  return Math.min(jitter(backoff), untilFree + Math.random() * TAKEOVER_SPREAD_MS);
 }
 
 class HeldLease implements Lease {
@@ -212,7 +203,6 @@ async function acquire(
 
   const storeKey = defaults.prefix + key;
   const owner = randomUUID();
-  const heldFor = holderAge();
 
   for (;;) {
     const now = Date.now();
@@ -250,9 +240,7 @@ async function acquire(
     const failedAt = Date.now();
     const waitLeft = giveUpAt - failedAt;
     if (waitLeft <= 0) return null;
-    const { holder } = result;
-    const pause = pollDelay(holder, holder ? heldFor(holder, failedAt) : 0, failedAt);
-    await sleep(Math.min(waitLeft, pause), signal);
+    await sleep(Math.min(waitLeft, pollDelay(result.holder, failedAt)), signal);
     signal?.throwIfAborted();
   }
 }

@@ -124,7 +124,7 @@ With `renew: false` there is no timer. With a `context` the lease is written onc
 ## Waiting
 
 A failed attempt is a write and is billed as one, so the question is how seldom a waiter can look without making the
-hand-over slow. A refused attempt returns the holder's `token`, `expiresAt` and `acquiredAt`, and the waiter uses them
+hand-over slow. A refused attempt returns the holder's `expiresAt` and `acquiredAt`, and the waiter uses them
 like this:
 
 - **The pause grows with the holder's age.** A holder that took the key a moment ago is likely to give it back soon,
@@ -132,9 +132,8 @@ like this:
   than 200 ms and no more than 2 s, then varied at random by half either way to keep waiters from moving in step. So a
   release is noticed after about an eighth of the hold time on average, and after 1 s on average for any hold longer
   than 8 s. Waiting 30 s for one holder takes about 25 writes where a fixed 200 ms pause took 150.
-- **The age comes from `acquiredAt`,** so a caller that arrives at a long-held key is slow from its first attempt. For
-  a lease written by a version that did not store it, the age is counted from the waiter's first look.
-- **A new `token` means a new holder,** and the pause starts short again.
+- **The age comes from `acquiredAt`,** so a caller that arrives at a long-held key is slow from its first attempt, and
+  a new holder starts short again. A lease written by a version that did not store it is polled at the short pause.
 - **The pause never runs past `expiresAt` plus the clock allowance.** A dead holder's key is taken over as soon as the
   condition allows, exactly as before. This is all `expiresAt` is used for: with renewal on it keeps moving and only
   says that the holder is alive, not when it will release, which is why the pause is based on age instead.

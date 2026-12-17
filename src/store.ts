@@ -10,7 +10,6 @@ export interface AcquireRequest {
 
 /** The lease that stood in the way of a failed attempt. */
 export interface Holder {
-  token: number;
   expiresAt: number;
   /** Unknown for a lease written by a version that did not record it. */
   acquiredAt: number | undefined;

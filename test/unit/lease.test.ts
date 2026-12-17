@@ -140,8 +140,10 @@ describe('waiting', () => {
 });
 
 describe('the cost of waiting', () => {
-  /** Makes every pause exactly its nominal length. */
-  const withoutJitter = () => vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  beforeEach(() => {
+    // Makes every pause exactly its nominal length.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+  });
 
   const attemptsWhileWaiting = async (lease: ReturnType<typeof setup>['lease'], store: MemoryStore, waitMs: number) => {
     const acquire = vi.spyOn(store, 'acquire');
@@ -156,7 +158,6 @@ describe('the cost of waiting', () => {
   });
 
   it('looks often at a key that was only just taken', async () => {
-    withoutJitter();
     const { lease, store } = setup();
     await lease('job');
 
@@ -164,7 +165,6 @@ describe('the cost of waiting', () => {
   });
 
   it('looks rarely at a key its holder has had for a long time', async () => {
-    withoutJitter();
     const { lease, store } = setup();
     await lease('job');
     await vi.advanceTimersByTimeAsync(60_000);
@@ -173,7 +173,6 @@ describe('the cost of waiting', () => {
   });
 
   it('slows down gradually as the holder keeps the key', async () => {
-    withoutJitter();
     const { lease, store } = setup();
     await lease('job');
 
@@ -182,7 +181,6 @@ describe('the cost of waiting', () => {
   });
 
   it('starts over when the key changes hands', async () => {
-    withoutJitter();
     const { lease, store } = setup();
     const first = await lease('job');
     await vi.advanceTimersByTimeAsync(60_000);
@@ -200,7 +198,6 @@ describe('the cost of waiting', () => {
   });
 
   it('takes over from a dead holder as soon as its lease has expired', async () => {
-    withoutJitter();
     const { lease } = setup();
     await lease('job', { renew: false, ttlMs: 10_000 });
     await vi.advanceTimersByTimeAsync(9_000);
@@ -211,18 +208,16 @@ describe('the cost of waiting', () => {
     expect(await Promise.race([waiting, 'still waiting'])).toHaveProperty('token', 2);
   });
 
-  it('measures the age of a holder that did not record it from the first look', async () => {
-    withoutJitter();
+  it('keeps the short pause for a holder that did not record when it took the key', async () => {
     const { lease, store } = setup();
-    store.omitAcquiredAt = true;
     await lease('job');
+    delete store.items.get('job')?.acquiredAt;
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(await attemptsWhileWaiting(lease, store, 3 * POLL_MS)).toBe(4);
   });
 
   it('keeps the short pause with a store that cannot say who holds the key', async () => {
-    withoutJitter();
     const { lease, store } = setup();
     store.hideHolder = true;
     await lease('job');

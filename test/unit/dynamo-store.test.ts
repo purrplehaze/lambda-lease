@@ -19,7 +19,7 @@ describe('a failed condition from another copy of the SDK', () => {
   it('means the key is busy when acquiring', async () => {
     const store = storeThatFailsWith(foreignConditionFailure());
 
-    expect(await store.acquire(request)).toEqual({ acquired: false });
+    expect(await store.acquire(request)).toStrictEqual({ acquired: false, holder: undefined });
   });
 
   it('reports the holder that DynamoDB returns with the failure', async () => {
@@ -28,7 +28,7 @@ describe('a failed condition from another copy of the SDK', () => {
 
     expect(await store.acquire(request)).toEqual({
       acquired: false,
-      holder: { token: 7, expiresAt: 5000, acquiredAt: 1000 },
+      holder: { expiresAt: 5000, acquiredAt: 1000 },
     });
   });
 

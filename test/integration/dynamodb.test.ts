@@ -7,16 +7,15 @@ import {
   UpdateItemCommand,
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DynamoStore } from '../../src/dynamo-store.js';
 import { createLease } from '../../src/index.js';
 
-const connection = {
+const client = new DynamoDBClient({
   endpoint: process.env.DYNAMODB_ENDPOINT ?? 'http://localhost:8000',
   region: 'local',
   credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
-};
-const client = new DynamoDBClient(connection);
+});
 const table = `leases-${randomUUID()}`;
 
 // In CI the database container can still be starting when the tests begin.
@@ -79,7 +78,7 @@ describe('DynamoStore', () => {
       acquiredAt: 5_678,
     });
 
-    expect(refused).toEqual({ acquired: false, holder: { token: 1, expiresAt, acquiredAt: 1_234 } });
+    expect(refused).toEqual({ acquired: false, holder: { expiresAt, acquiredAt: 1_234 } });
   });
 
   it('reports a holder written by a version that did not record when it took the key', async () => {
@@ -96,7 +95,7 @@ describe('DynamoStore', () => {
 
     expect(await claim(key, 'b')).toEqual({
       acquired: false,
-      holder: { token: 1, expiresAt: 9999999999999, acquiredAt: undefined },
+      holder: { expiresAt: 9999999999999, acquiredAt: undefined },
     });
   });
 
@@ -152,41 +151,32 @@ describe('DynamoStore', () => {
 
 describe('waiting', () => {
   const store = new DynamoStore(client, table);
+  const lease = createLease({ table, client });
 
-  /** A client that counts the requests it sends. */
-  const countingClient = () => {
-    const counted = new DynamoDBClient(connection);
-    const count = { requests: 0 };
-    counted.middlewareStack.add(
-      (next) => (args) => {
-        count.requests++;
-        return next(args);
-      },
-      { step: 'initialize' },
-    );
-    return { counted, count };
+  const heldForTenMinutes = async () => {
+    const key = randomUUID();
+    const now = Date.now();
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: now + 60_000, acquiredAt: now - 600_000 });
+    return key;
   };
 
   it('spends few writes on a key its holder has had for a long time', async () => {
-    const key = randomUUID();
-    const tenMinutesAgo = Date.now() - 600_000;
-    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: tenMinutesAgo });
-    const { counted, count } = countingClient();
+    const key = await heldForTenMinutes();
+    const send = vi.spyOn(client, 'send');
 
-    const held = await createLease({ table, client: counted })(key, { waitMs: 3_000 });
+    const held = await lease(key, { waitMs: 1_000 });
+    const requests = send.mock.calls.length;
+    send.mockRestore();
 
     expect(held).toBeNull();
-    // One attempt at the start, one at the end, and a pause of 1 to 3 s in between. It used to take about 15.
-    expect(count.requests).toBeLessThanOrEqual(4);
-    counted.destroy();
+    // One attempt at the start and one at the end: the pause is 1 to 3 s. It used to take about 5.
+    expect(requests).toBe(2);
   });
 
   it('still gets a key that is released while the waiter has backed off', async () => {
-    const key = randomUUID();
-    const tenMinutesAgo = Date.now() - 600_000;
-    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: tenMinutesAgo });
+    const key = await heldForTenMinutes();
 
-    const waiting = createLease({ table, client })(key, { waitMs: 10_000 });
+    const waiting = lease(key, { waitMs: 10_000 });
     await store.release(key, 'a');
     await using held = await waiting;
 

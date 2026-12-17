@@ -25,10 +25,9 @@ const numberIn = (value: AttributeValue | undefined) => (value?.N === undefined 
 /** Reads the item DynamoDB attaches to a failed condition when asked to. */
 function holderFrom(error: unknown): Holder | undefined {
   const item = (error as { Item?: Record<string, AttributeValue> }).Item;
-  const token = numberIn(item?.token);
   const expiresAt = numberIn(item?.expiresAt);
-  if (token === undefined || expiresAt === undefined) return undefined;
-  return { token, expiresAt, acquiredAt: numberIn(item?.acquiredAt) };
+  if (expiresAt === undefined) return undefined;
+  return { expiresAt, acquiredAt: numberIn(item?.acquiredAt) };
 }
 
 export class DynamoStore implements Store {
