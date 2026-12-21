@@ -10,6 +10,15 @@ import { createLease } from './lambda-lease/index.js';
 const client = new DynamoDBClient({});
 const lease = createLease({ table: process.env.LEASE_TABLE, client });
 const STATE = process.env.STATE_TABLE;
+
+let leaseWrites = 0;
+client.middlewareStack.add(
+  (next) => (args) => {
+    if (args.input.TableName === process.env.LEASE_TABLE) leaseWrites++;
+    return next(args);
+  },
+  { step: 'initialize' },
+);
 const instanceId = Math.random().toString(36).slice(2, 10);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -117,6 +126,15 @@ async function probe(event, context) {
   return { acquiredAt: null, attempts };
 }
 
+/** Waits for the key and reports how many writes the wait took. */
+async function wait(event, context) {
+  const writesBefore = leaseWrites;
+  const held = await lease(event.key, leaseOptions(event, context));
+  const result = { acquired: held !== null, acquiredAt: held ? Date.now() : null, writes: leaseWrites - writesBefore };
+  await held?.release();
+  return result;
+}
+
 async function hold(event, context) {
   const held = await lease(event.key, leaseOptions(event, context));
   if (!held) return { acquired: false };
@@ -194,7 +212,7 @@ async function usingSyntax(event, context) {
   return run(lease, event, context);
 }
 
-const scenarios = { contend, probe, hold, hang, crash, signal, leak, spin, using: usingSyntax };
+const scenarios = { contend, probe, wait, hold, hang, crash, signal, leak, spin, using: usingSyntax };
 
 export const handler = async (event, context) => {
   const scenario = scenarios[event.scenario];

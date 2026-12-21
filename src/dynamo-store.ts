@@ -1,5 +1,5 @@
-import { type DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
-import type { AcquireRequest, AcquireResult, Store } from './store.js';
+import { type AttributeValue, type DynamoDBClient, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
+import type { AcquireRequest, AcquireResult, Holder, Store } from './store.js';
 
 // Released items stay in the table so the token keeps growing. DynamoDB's TTL removes them once they have been idle
 // this long, and the token of a removed key starts again from 1.
@@ -9,6 +9,8 @@ const NAMES = {
   '#owner': 'owner',
   '#token': 'token',
   '#expiresAt': 'expiresAt',
+  '#acquiredAt': 'acquiredAt',
+  '#acquiredBy': 'acquiredBy',
   '#purgeAt': 'purgeAt',
 };
 
@@ -19,6 +21,18 @@ const purgeAt = (expiresAt: number) => String(Math.floor(expiresAt / 1000) + PUR
 const isConditionFailure = (error: unknown) =>
   error instanceof Error && error.name === 'ConditionalCheckFailedException';
 
+const numberIn = (value: AttributeValue | undefined) => (value?.N === undefined ? undefined : Number(value.N));
+
+/** Reads the item DynamoDB attaches to a failed condition when asked to. */
+function holderFrom(error: unknown): Holder | undefined {
+  const item = (error as { Item?: Record<string, AttributeValue> }).Item;
+  const expiresAt = numberIn(item?.expiresAt);
+  if (expiresAt === undefined) return undefined;
+  // A holder on a version that does not write `acquiredAt` leaves the previous holder's value on the item.
+  const ownAge = item?.acquiredBy?.S !== undefined && item.acquiredBy.S === item.owner?.S;
+  return { expiresAt, acquiredAt: ownAge ? numberIn(item?.acquiredAt) : undefined };
+}
+
 export class DynamoStore implements Store {
   readonly #client: DynamoDBClient;
   readonly #table: string;
@@ -28,29 +42,34 @@ export class DynamoStore implements Store {
     this.#table = table;
   }
 
-  async acquire({ key, owner, freeBefore, expiresAt }: AcquireRequest): Promise<AcquireResult> {
+  async acquire({ key, owner, freeBefore, expiresAt, acquiredAt }: AcquireRequest): Promise<AcquireResult> {
     try {
       const { Attributes } = await this.#client.send(
         new UpdateItemCommand({
           TableName: this.#table,
           Key: { pk: { S: key } },
-          UpdateExpression: 'SET #owner = :owner, #expiresAt = :expiresAt, #purgeAt = :purgeAt ADD #token :one',
+          UpdateExpression:
+            'SET #owner = :owner, #expiresAt = :expiresAt, #acquiredAt = :acquiredAt, #acquiredBy = :owner, ' +
+            '#purgeAt = :purgeAt ADD #token :one',
           // The owner clause makes a retried request succeed when the first attempt landed but its response was lost.
           ConditionExpression: 'attribute_not_exists(#owner) OR #expiresAt < :freeBefore OR #owner = :owner',
           ExpressionAttributeNames: NAMES,
           ExpressionAttributeValues: {
             ':owner': { S: owner },
             ':expiresAt': { N: String(expiresAt) },
+            ':acquiredAt': { N: String(acquiredAt) },
             ':purgeAt': { N: purgeAt(expiresAt) },
             ':freeBefore': { N: String(freeBefore) },
             ':one': { N: '1' },
           },
           ReturnValues: 'UPDATED_NEW',
+          // Costs no extra capacity, and tells a waiter how long it can stay away.
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
         }),
       );
       return { acquired: true, token: Number(Attributes?.token?.N) };
     } catch (error) {
-      if (isConditionFailure(error)) return { acquired: false };
+      if (isConditionFailure(error)) return { acquired: false, holder: holderFrom(error) };
       throw error;
     }
   }

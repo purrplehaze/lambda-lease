@@ -4,9 +4,10 @@ import {
   DeleteTableCommand,
   DynamoDBClient,
   GetItemCommand,
+  UpdateItemCommand,
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DynamoStore } from '../../src/dynamo-store.js';
 import { createLease } from '../../src/index.js';
 
@@ -55,13 +56,50 @@ const inOneSecond = () => Date.now() + 1_000;
 describe('DynamoStore', () => {
   const store = new DynamoStore(client, table);
   const claim = (key: string, owner: string) =>
-    store.acquire({ key, owner, freeBefore: Date.now(), expiresAt: Date.now() + 60_000 });
+    store.acquire({ key, owner, freeBefore: Date.now(), expiresAt: Date.now() + 60_000, acquiredAt: Date.now() });
 
   it('lets exactly one owner hold a key', async () => {
     const key = randomUUID();
 
     expect(await claim(key, 'a')).toEqual({ acquired: true, token: 1 });
-    expect(await claim(key, 'b')).toEqual({ acquired: false });
+    expect(await claim(key, 'b')).toMatchObject({ acquired: false });
+  });
+
+  it('tells a refused owner about the lease that is in the way', async () => {
+    const key = randomUUID();
+    const expiresAt = Date.now() + 60_000;
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt, acquiredAt: 1_234 });
+
+    const refused = await store.acquire({
+      key,
+      owner: 'b',
+      freeBefore: 0,
+      expiresAt: expiresAt + 1,
+      acquiredAt: 5_678,
+    });
+
+    expect(refused).toEqual({ acquired: false, holder: { expiresAt, acquiredAt: 1_234 } });
+  });
+
+  it('does not take the age of an earlier holder for that of one that did not record its own', async () => {
+    const key = randomUUID();
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: Date.now() + 60_000, acquiredAt: 1_234 });
+    await store.release(key, 'a');
+    // The acquiring write of 0.2.0, which knows nothing about `acquiredAt`.
+    await client.send(
+      new UpdateItemCommand({
+        TableName: table,
+        Key: { pk: { S: key } },
+        UpdateExpression: 'SET #owner = :owner, expiresAt = :expiresAt ADD #token :one',
+        ExpressionAttributeNames: { '#owner': 'owner', '#token': 'token' },
+        ExpressionAttributeValues: { ':owner': { S: 'old' }, ':expiresAt': { N: '9999999999999' }, ':one': { N: '1' } },
+      }),
+    );
+
+    expect(await claim(key, 'b')).toEqual({
+      acquired: false,
+      holder: { expiresAt: 9999999999999, acquiredAt: undefined },
+    });
   });
 
   it('keeps the token growing across releases', async () => {
@@ -75,7 +113,7 @@ describe('DynamoStore', () => {
 
   it('gives an expired lease to the next owner', async () => {
     const key = randomUUID();
-    await store.acquire({ key, owner: 'a', freeBefore: Date.now(), expiresAt: Date.now() - 1 });
+    await store.acquire({ key, owner: 'a', freeBefore: Date.now(), expiresAt: Date.now() - 1, acquiredAt: Date.now() });
 
     expect(await claim(key, 'b')).toEqual({ acquired: true, token: 2 });
   });
@@ -101,7 +139,7 @@ describe('DynamoStore', () => {
 
     await store.release(key, 'b');
 
-    expect(await claim(key, 'c')).toEqual({ acquired: false });
+    expect(await claim(key, 'c')).toMatchObject({ acquired: false });
   });
 
   it('writes a purge time for the DynamoDB TTL', async () => {
@@ -111,6 +149,41 @@ describe('DynamoStore', () => {
     const { Item } = await client.send(new GetItemCommand({ TableName: table, Key: { pk: { S: key } } }));
 
     expect(Number(Item?.purgeAt?.N)).toBeGreaterThan(Date.now() / 1000);
+  });
+});
+
+describe('waiting', () => {
+  const store = new DynamoStore(client, table);
+  const lease = createLease({ table, client });
+
+  const heldForTenMinutes = async () => {
+    const key = randomUUID();
+    const now = Date.now();
+    await store.acquire({ key, owner: 'a', freeBefore: 0, expiresAt: now + 60_000, acquiredAt: now - 600_000 });
+    return key;
+  };
+
+  it('spends few writes on a key its holder has had for a long time', async () => {
+    const key = await heldForTenMinutes();
+    const send = vi.spyOn(client, 'send');
+
+    const held = await lease(key, { waitMs: 1_000 });
+    const requests = send.mock.calls.length;
+    send.mockRestore();
+
+    expect(held).toBeNull();
+    // One attempt at the start and one at the end: the pause is 1 to 3 s. It used to take about 5.
+    expect(requests).toBe(2);
+  });
+
+  it('still gets a key that is released while the waiter has backed off', async () => {
+    const key = await heldForTenMinutes();
+
+    const waiting = lease(key, { waitMs: 10_000 });
+    await store.release(key, 'a');
+    await using held = await waiting;
+
+    expect(held?.token).toBe(2);
   });
 });
 
